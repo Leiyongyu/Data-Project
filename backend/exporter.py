@@ -2,20 +2,22 @@ from __future__ import annotations
 
 import re
 import shutil
+import zipfile
 from collections import defaultdict
 from copy import copy
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
 from backend.config import settings
 from backend.database import db_connection
-from backend.inventory_service import ensure_fifo_allocations
+from backend.services.inventory_service import ensure_fifo_allocations
 
 
 PURCHASE_TEMPLATE = "《外贸企业出口退税进货明细申报表》导入模板-纳税号-批次号.xlsx"
@@ -345,8 +347,7 @@ def save_forex_file(
 def save_all_forex_file(
     template: Path,
     output: Path,
-    exports: list[dict],
-    purchases_by_relation: dict[str, dict],
+    supplier_exports: list[dict],
     supplier_codes: dict[str, str],
     receipt_index: dict[str, list[dict]],
     fob_totals: dict[str, Decimal],
@@ -354,9 +355,8 @@ def save_all_forex_file(
     workbook = load_workbook(template)
     sheet = workbook["出口业务收汇情况表模板"]
     matrix = []
-    for export_row in exports:
-        purchase = purchases_by_relation[export_row["correlation_no"]]
-        supplier_tax_id = purchase["supplier_tax_id"]
+    for export_row in supplier_exports:
+        supplier_tax_id = export_row["_supplier_tax_id"]
         batch = supplier_codes[supplier_tax_id]
         matrix.extend(
             forex_values(supplier_tax_id, batch, export_row, receipt, fob_totals)
@@ -420,8 +420,7 @@ def aggregate_receipts(
 def save_enterprise_file(
     template: Path,
     output: Path,
-    exports: list[dict],
-    purchases_by_relation: dict[str, dict],
+    supplier_exports: list[dict],
     supplier_codes: dict[str, str],
     receipt_index: dict[str, list[dict]],
     fob_totals: dict[str, Decimal],
@@ -429,9 +428,8 @@ def save_enterprise_file(
     workbook = load_workbook(template)
     sheet = workbook["Sheet2"]
     matrix = []
-    for sequence, export_row in enumerate(exports, start=1):
-        purchase = purchases_by_relation[export_row["correlation_no"]]
-        batch = supplier_codes[purchase["supplier_tax_id"]]
+    for sequence, export_row in enumerate(supplier_exports, start=1):
+        batch = supplier_codes[export_row["_supplier_tax_id"]]
         aggregate = aggregate_receipts(export_row, receipt_index, fob_totals)
         receipts = aggregate["receipts"]
         fob_rmb = aggregate["fob_rmb"]
@@ -471,19 +469,63 @@ def save_enterprise_file(
     workbook.save(output)
 
 
+def save_generation_error_file(
+    output: Path, generation_errors: list[dict[str, Any]]
+) -> None:
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "生成错误清单"
+    sheet.append(
+        [
+            "序号", "报关单号", "合同协议号", "项号", "SKU",
+            "商品名称", "需求数量", "单位", "错误原因",
+        ]
+    )
+    for position, error in enumerate(generation_errors, start=1):
+        sheet.append(
+            [
+                position,
+                str(error.get("customs_declaration_no") or ""),
+                str(error.get("contract_no") or ""),
+                str(error.get("item_no") or ""),
+                str(error.get("sku") or ""),
+                str(error.get("product_name") or ""),
+                str(error.get("quantity") or ""),
+                str(error.get("unit") or ""),
+                str(error.get("error") or ""),
+            ]
+        )
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = f"A1:I{max(sheet.max_row, 1)}"
+    sheet.column_dimensions["A"].width = 10
+    sheet.column_dimensions["B"].width = 24
+    sheet.column_dimensions["C"].width = 28
+    sheet.column_dimensions["D"].width = 10
+    sheet.column_dimensions["E"].width = 24
+    sheet.column_dimensions["F"].width = 24
+    sheet.column_dimensions["G"].width = 14
+    sheet.column_dimensions["H"].width = 10
+    sheet.column_dimensions["I"].width = 100
+    for cell in sheet[1]:
+        cell.font = Font(bold=True)
+    for row in sheet.iter_rows(min_row=2, min_col=9, max_col=9):
+        row[0].alignment = Alignment(wrap_text=True, vertical="top")
+    workbook.save(output)
+
+
 def load_export_data(cursor, generation_id: str) -> tuple[list[dict], list[dict], list[dict], dict]:
     cursor.execute("SELECT * FROM tax_refund_purchase_details ORDER BY correlation_no, allocation_sequence, id")
     purchases_before = cursor.fetchall()
     cursor.execute("SELECT * FROM tax_refund_export_details ORDER BY correlation_no")
     all_exports = cursor.fetchall()
     cursor.execute(
-        "SELECT customs_declaration_no, item_no, specification FROM customs_declaration_items"
+        "SELECT contract_no, item_no, specification FROM customs_declaration_items"
     )
     customs_skus = {
-        (str(row["customs_declaration_no"] or "").strip(), str(int(row["item_no"])).zfill(3)):
+        (str(row["contract_no"] or "").strip(), str(int(row["item_no"])).zfill(3)):
             row["specification"]
         for row in cursor.fetchall()
-        if row.get("customs_declaration_no") and str(row.get("item_no") or "").isdigit()
+        if row.get("contract_no") and str(row.get("item_no") or "").isdigit()
     }
     manual_relations = {
         row["correlation_no"]
@@ -506,7 +548,7 @@ def load_export_data(cursor, generation_id: str) -> tuple[list[dict], list[dict]
             continue
         full_customs_no = str(export.get("customs_declaration_no") or "")
         export["inventory_sku"] = customs_skus.get(
-            (full_customs_no[:18], full_customs_no[-3:])
+            (str(export.get("contract_no") or "").strip(), full_customs_no[-3:])
         )
         fifo_exports.append(export)
 
@@ -545,7 +587,67 @@ def load_export_data(cursor, generation_id: str) -> tuple[list[dict], list[dict]
     return purchases, exports, receipts, allocation_stats
 
 
-def generate_final_package() -> dict[str, Any]:
+def split_exports_by_supplier(
+    purchases: list[dict],
+    exports: list[dict],
+    supplier_codes: dict[str, str],
+) -> tuple[dict[str, list[dict]], list[dict]]:
+    """按FIFO实际进货数量拆分出口数量和FOB，使每个供应商批次只申报自身份额。"""
+    quantities: dict[str, dict[str, Decimal]] = defaultdict(
+        lambda: defaultdict(lambda: Decimal("0"))
+    )
+    for purchase in purchases:
+        relation = purchase["correlation_no"]
+        supplier = str(purchase.get("supplier_tax_id") or "").strip()
+        if not supplier:
+            raise ValueError(f"关联号{relation}的进货明细缺少供应商纳税号")
+        quantities[relation][supplier] += decimal_value(purchase["quantity"])
+
+    rows_by_supplier: dict[str, list[dict]] = defaultdict(list)
+    all_supplier_rows: list[dict] = []
+    for export in exports:
+        relation = export["correlation_no"]
+        supplier_quantities = quantities.get(relation)
+        if not supplier_quantities:
+            raise ValueError(f"关联号{relation}没有可用于拆分的进货数量")
+        export_quantity = decimal_value(export["export_quantity"])
+        if export_quantity <= 0:
+            raise ValueError(f"关联号{relation}出口数量必须大于0，无法按供应商拆分")
+        allocated_quantity = sum(supplier_quantities.values(), Decimal("0"))
+        if allocated_quantity != export_quantity:
+            raise ValueError(
+                f"关联号{relation}进货数量合计{allocated_quantity}与出口数量"
+                f"{export_quantity}不一致，无法按供应商拆分"
+            )
+
+        suppliers = sorted(
+            supplier_quantities,
+            key=lambda supplier: (supplier_codes[supplier], supplier),
+        )
+        original_fob = decimal_value(export["fob_value_usd"])
+        remaining_fob = original_fob
+        for position, supplier in enumerate(suppliers):
+            quantity = supplier_quantities[supplier]
+            if position == len(suppliers) - 1:
+                supplier_fob = remaining_fob
+            else:
+                supplier_fob = (
+                    original_fob * quantity / export_quantity
+                ).quantize(Decimal("0.0001"), rounding=ROUND_HALF_UP)
+                remaining_fob -= supplier_fob
+            supplier_export = dict(export)
+            supplier_export["export_quantity"] = quantity
+            supplier_export["fob_value_usd"] = supplier_fob
+            supplier_export["_supplier_tax_id"] = supplier
+            rows_by_supplier[supplier].append(supplier_export)
+            all_supplier_rows.append(supplier_export)
+    return dict(rows_by_supplier), all_supplier_rows
+
+
+def generate_final_package(
+    generation_errors: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    generation_errors = list(generation_errors or [])
     template_dir = Path(settings.template_dir)
     templates = {
         "purchase": template_dir / PURCHASE_TEMPLATE,
@@ -573,20 +675,6 @@ def generate_final_package() -> dict[str, Any]:
                     cursor, generation_id
                 )
 
-            purchases_by_relation_list: dict[str, list[dict]] = defaultdict(list)
-            for row in purchases:
-                purchases_by_relation_list[row["correlation_no"]].append(row)
-            purchases_by_relation = {
-                relation: rows[0] for relation, rows in purchases_by_relation_list.items()
-            }
-            for relation, rows in purchases_by_relation_list.items():
-                suppliers = {row["supplier_tax_id"] for row in rows}
-                if len(suppliers) != 1:
-                    raise ValueError(
-                        f"关联号{relation}的进货明细涉及多个供应商，无法生成单一供应商批次"
-                    )
-
-            exports_by_relation = {row["correlation_no"]: row for row in exports}
             supplier_totals: dict[str, Decimal] = defaultdict(lambda: Decimal("0"))
             purchases_by_supplier: dict[str, list[dict]] = defaultdict(list)
             for row in purchases:
@@ -604,6 +692,9 @@ def generate_final_package() -> dict[str, Any]:
                 supplier: generated_batch_code(position, skip_002=skip_002)
                 for position, supplier in enumerate(ranked_suppliers, start=1)
             }
+            exports_by_supplier, supplier_exports = split_exports_by_supplier(
+                purchases, exports, supplier_codes
+            )
             generated_relations: dict[str, str] = {}
             for purchase in purchases:
                 batch = supplier_codes[purchase["supplier_tax_id"]]
@@ -631,13 +722,7 @@ def generate_final_package() -> dict[str, Any]:
                 supplier_dir = temp_directory / batch
                 supplier_dir.mkdir()
                 purchase_rows = purchases_by_supplier[supplier]
-                export_rows = []
-                seen_relations = set()
-                for purchase in purchase_rows:
-                    relation = purchase["correlation_no"]
-                    if relation not in seen_relations:
-                        export_rows.append(exports_by_relation[relation])
-                        seen_relations.add(relation)
+                export_rows = exports_by_supplier[supplier]
                 save_purchase_file(
                     templates["purchase"],
                     supplier_dir
@@ -665,15 +750,20 @@ def generate_final_package() -> dict[str, Any]:
 
             enterprise_path = temp_directory / "企业收汇情况表.xlsx"
             save_enterprise_file(
-                templates["enterprise"], enterprise_path, exports,
-                purchases_by_relation, supplier_codes, receipt_index, fob_totals,
+                templates["enterprise"], enterprise_path, supplier_exports,
+                supplier_codes, receipt_index, fob_totals,
             )
             generated_files += 1
             save_all_forex_file(
                 templates["forex"], temp_directory / "出口业务收汇情况表_全部汇总.xlsx",
-                exports, purchases_by_relation, supplier_codes, receipt_index, fob_totals,
+                supplier_exports, supplier_codes, receipt_index, fob_totals,
             )
             generated_files += 1
+            if generation_errors:
+                save_generation_error_file(
+                    temp_directory / "生成错误清单.xlsx", generation_errors
+                )
+                generated_files += 1
 
             if final_directory.exists():
                 final_directory.rename(backup_directory)
@@ -693,6 +783,17 @@ def generate_final_package() -> dict[str, Any]:
 
     if backup_directory.exists():
         shutil.rmtree(backup_directory, ignore_errors=True)
+    package_path = output_root / "外汇退税生成文件.zip"
+    temporary_package = output_root / f".外汇退税生成文件_{directory_suffix}.tmp.zip"
+    with zipfile.ZipFile(
+        temporary_package, "w", compression=zipfile.ZIP_DEFLATED
+    ) as archive:
+        for path in sorted(final_directory.rglob("*.xlsx")):
+            archive.write(
+                path,
+                arcname=path.relative_to(final_directory).as_posix(),
+            )
+    temporary_package.replace(package_path)
     return {
         "generation_id": generation_id,
         "output_dir": str(final_directory),
@@ -702,6 +803,13 @@ def generate_final_package() -> dict[str, Any]:
         "generated_files": generated_files,
         "purchase_rows": len(purchases),
         "export_rows": len(exports),
+        "supplier_export_rows": len(supplier_exports),
         "receipt_rows": len(receipts),
+        "error_count": len(generation_errors),
+        "errors": generation_errors,
+        "download_package": {
+            "name": package_path.name,
+            "url": "/api/export/download-package",
+        },
         **allocation_stats,
     }

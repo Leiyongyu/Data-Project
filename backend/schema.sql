@@ -108,13 +108,68 @@ CREATE TABLE IF NOT EXISTS foreign_exchange_receipts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 COMMENT='外汇回款明细表，读取外汇回款汇总表Sheet1前15列，忽略最后一列结汇时间';
 
+CREATE TABLE IF NOT EXISTS purchase_invoice_summary (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '数据库自增主键',
+    invoice_year SMALLINT UNSIGNED NOT NULL COMMENT '采购发票所属年份；从工作表名称或开票日期识别',
+    source_sequence INT NOT NULL COMMENT '来源工作表“序号”，仅用于追溯，不作为增量业务键',
+    invoice_identity VARCHAR(100) NOT NULL COMMENT '发票稳定标识；优先使用数电发票号码，否则使用发票代码和发票号码组合',
+    invoice_line_no INT NOT NULL COMMENT '同一发票内商品行顺序，从1开始',
+    invoice_code VARCHAR(50) NULL COMMENT '来源字段“发票代码”，按文本保存避免前导零丢失',
+    invoice_no VARCHAR(50) NULL COMMENT '来源字段“发票号码”，按文本保存避免前导零丢失',
+    digital_invoice_no VARCHAR(50) NULL COMMENT '来源字段“数电发票号码”，按文本保存避免精度丢失',
+    seller_tax_id VARCHAR(50) NULL COMMENT '销方识别号',
+    seller_name VARCHAR(500) NULL COMMENT '销方名称',
+    buyer_tax_id VARCHAR(50) NULL COMMENT '购方识别号',
+    buyer_name VARCHAR(500) NULL COMMENT '购买方名称',
+    invoice_datetime DATETIME NULL COMMENT '开票日期及时间',
+    tax_classification_code VARCHAR(100) NULL COMMENT '税收分类编码，按文本保存',
+    special_business_type VARCHAR(255) NULL COMMENT '特定业务类型',
+    goods_or_service_name VARCHAR(1000) NULL COMMENT '开票品名；已去除星号前的商品大类，例如*发动机*涡轮增压器保存为涡轮增压器',
+    specification VARCHAR(500) NULL COMMENT '来源Excel中的原始规格型号',
+    resolved_sku VARCHAR(500) NULL COMMENT '完整SKU；优先取原始规格型号，原始值为空时按商品行与备注SKU顺序补全',
+    resolved_sku_source VARCHAR(30) NOT NULL DEFAULT 'UNRESOLVED' COMMENT '完整SKU来源：SPECIFICATION原规格、REMARK_ORDERED备注顺序或UNRESOLVED未识别',
+    unit VARCHAR(50) NULL COMMENT '计量单位',
+    quantity DECIMAL(20,6) NULL COMMENT '商品数量',
+    unit_price DECIMAL(24,12) NULL COMMENT '商品不含税单价',
+    amount DECIMAL(20,2) NULL COMMENT '商品不含税金额，币种RMB',
+    tax_rate VARCHAR(30) NULL COMMENT '税率或征收率原始显示值，例如13%',
+    tax_amount DECIMAL(20,2) NULL COMMENT '商品税额，币种RMB',
+    total_with_tax DECIMAL(20,2) NULL COMMENT '价税合计，币种RMB',
+    invoice_source VARCHAR(100) NULL COMMENT '发票来源',
+    invoice_type VARCHAR(100) NULL COMMENT '发票票种',
+    invoice_status VARCHAR(100) NULL COMMENT '发票状态',
+    is_positive_invoice VARCHAR(50) NULL COMMENT '是否正数发票，保留来源显示值',
+    invoice_risk_level VARCHAR(100) NULL COMMENT '发票风险等级',
+    issuer VARCHAR(255) NULL COMMENT '开票人',
+    remark TEXT NULL COMMENT '来源备注',
+    upload_batch_id CHAR(36) NOT NULL COMMENT '本次文件上传批次UUID',
+    uploaded_file_name VARCHAR(500) NOT NULL COMMENT '用户上传的原始Excel文件名',
+    source_hash CHAR(64) NOT NULL COMMENT '上传文件SHA-256哈希，用于追溯文件版本',
+    source_sheet VARCHAR(100) NOT NULL COMMENT '数据来源工作表名称',
+    source_row INT NOT NULL COMMENT '数据在原Excel中的行号',
+    imported_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '数据导入时间',
+    PRIMARY KEY (id),
+    KEY idx_purchase_summary_year_sequence (invoice_year, source_sequence),
+    UNIQUE KEY uk_purchase_summary_invoice_line (invoice_identity, invoice_line_no),
+    KEY idx_purchase_summary_digital_no (digital_invoice_no),
+    KEY idx_purchase_summary_invoice_no (invoice_no),
+    KEY idx_purchase_summary_invoice_date (invoice_datetime),
+    KEY idx_purchase_summary_seller_tax_id (seller_tax_id),
+    KEY idx_purchase_summary_goods (goods_or_service_name(100)),
+    KEY idx_purchase_summary_source (source_hash, source_row)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='采购发票汇总商品明细；读取全部非空工作表并按发票号码整单增量覆盖';
+
 CREATE TABLE IF NOT EXISTS customs_declaration_items (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '数据库自增主键',
-    contract_no VARCHAR(100) NOT NULL COMMENT '报关单页合同协议号；同一合同重新上传时整单覆盖',
+    contract_no VARCHAR(100) NOT NULL COMMENT '报关单页合同协议号；一个合同允许拆分为多份报关资料',
     invoice_no VARCHAR(100) NOT NULL COMMENT 'INVOICE页INV. NO对应的发票号码',
-    customs_declaration_no VARCHAR(30) NULL COMMENT 'PDF海关出口货物报关单页面的18位海关编号，即报关单号',
-    declaration_date DATE NULL COMMENT 'PDF海关出口货物报关单页面的申报日期',
-    export_date DATE NULL COMMENT '根据18位报关单号从报关单出口日期表自动匹配的出口日期',
+    source_document_key CHAR(64) NOT NULL COMMENT '合同号+源文件名生成的报关资料标识；同文件重传整份覆盖',
+    document_total_usd DECIMAL(20,4) NOT NULL COMMENT '该份报关Excel全部商品美元总价；用于匹配回款表报关合同金额',
+    customs_match_status VARCHAR(20) NOT NULL DEFAULT 'UNMATCHED' COMMENT '18位报关单匹配状态：MATCHED、UNMATCHED或AMBIGUOUS',
+    customs_declaration_no VARCHAR(30) NULL COMMENT '按合同号及报关总金额匹配的18位海关编号',
+    declaration_date DATE NULL COMMENT '预留海关申报日期；当前报关Excel初次上传时为空',
+    export_date DATE NULL COMMENT '根据合同协议号从外汇回款汇总表自动匹配的出口日期',
     declaration_month CHAR(6) NULL COMMENT '生成出口明细时填写的申报年月，格式YYYYMM；初次上传为空',
     declaration_batch CHAR(3) NULL COMMENT '生成出口明细时填写的三位申报批次；初次上传为空',
     sequence_no CHAR(8) NULL COMMENT '报关单商品项号补足8位后的申报序号；初次上传为空',
@@ -141,7 +196,8 @@ CREATE TABLE IF NOT EXISTS customs_declaration_items (
     imported_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '首次导入时间',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近覆盖更新时间',
     PRIMARY KEY (id),
-    UNIQUE KEY uk_customs_contract_item (contract_no, item_no),
+    UNIQUE KEY uk_customs_document_item (source_document_key, item_no),
+    UNIQUE KEY uk_customs_declaration_item (customs_declaration_no, item_no),
     KEY idx_customs_contract_no (contract_no),
     KEY idx_customs_invoice_no (invoice_no),
     KEY idx_customs_declaration_no (customs_declaration_no),
@@ -149,55 +205,7 @@ CREATE TABLE IF NOT EXISTS customs_declaration_items (
     KEY idx_customs_product_code (product_code),
     KEY idx_customs_upload_row (source_hash, source_row)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-COMMENT='报关资料商品明细表；按合同协议号执行整单覆盖式增量导入';
-
-CREATE TABLE IF NOT EXISTS customs_export_dates (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '数据库自增主键',
-    customs_declaration_no VARCHAR(30) NOT NULL COMMENT '18位报关单号，也是本表增量更新唯一业务键',
-    export_date DATE NOT NULL COMMENT '报关单实际出口日期；用于自动回填报关资料及生成出口明细',
-    upload_batch_id CHAR(36) NOT NULL COMMENT '本次Excel上传批次UUID',
-    uploaded_file_name VARCHAR(500) NOT NULL COMMENT '用户上传的原始Excel文件名',
-    source_hash CHAR(64) NOT NULL COMMENT '上传Excel文件SHA-256哈希，用于追溯文件版本',
-    source_sheet VARCHAR(100) NOT NULL DEFAULT 'Sheet1' COMMENT '数据来源工作表名称',
-    source_row INT NOT NULL COMMENT '数据在原Excel中的行号',
-    imported_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '首次导入时间',
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近增量更新时间',
-    PRIMARY KEY (id),
-    UNIQUE KEY uk_customs_export_date_no (customs_declaration_no),
-    KEY idx_customs_export_date (export_date),
-    KEY idx_customs_export_date_source (source_hash, source_row)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-COMMENT='报关单出口日期匹配表；上传Excel时按18位报关单号增量覆盖';
-
-CREATE TABLE IF NOT EXISTS purchase_invoice_items (
-    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '数据库自增主键',
-    invoice_no VARCHAR(30) NOT NULL COMMENT '电子发票号码；同一发票重新上传时整单覆盖',
-    invoice_date DATE NOT NULL COMMENT '电子发票开票日期',
-    seller_name VARCHAR(500) NOT NULL COMMENT '销售方名称',
-    seller_tax_id VARCHAR(50) NOT NULL COMMENT '销售方统一社会信用代码或纳税人识别号',
-    item_sequence INT NOT NULL COMMENT '商品在本张发票中的顺序号，从1开始连续生成',
-    project_name VARCHAR(1000) NOT NULL COMMENT '发票商品明细项目名称，自动合并PDF中的换行文本',
-    specification VARCHAR(500) NULL COMMENT '发票商品明细规格型号',
-    unit VARCHAR(50) NULL COMMENT '发票商品明细单位',
-    quantity DECIMAL(20,6) NULL COMMENT '发票商品明细数量',
-    unit_price DECIMAL(24,12) NULL COMMENT '发票商品明细不含税单价',
-    amount DECIMAL(20,2) NOT NULL COMMENT '发票商品明细不含税金额，币种RMB',
-    tax_rate VARCHAR(30) NOT NULL COMMENT '发票商品明细税率或征收率，保留原始显示值，例如13%或免税',
-    tax_amount DECIMAL(20,2) NOT NULL COMMENT '发票商品明细税额，币种RMB',
-    upload_batch_id CHAR(36) NOT NULL COMMENT '本次文件上传批次UUID',
-    uploaded_file_name VARCHAR(500) NOT NULL COMMENT '用户上传的原始PDF文件名',
-    source_hash CHAR(64) NOT NULL COMMENT '上传PDF文件SHA-256哈希，用于追溯文件版本',
-    source_page INT NOT NULL DEFAULT 1 COMMENT '商品明细在原PDF中的页码，从1开始',
-    imported_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '首次导入时间',
-    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近覆盖更新时间',
-    PRIMARY KEY (id),
-    UNIQUE KEY uk_purchase_invoice_item (invoice_no, item_sequence),
-    KEY idx_purchase_invoice_no (invoice_no),
-    KEY idx_purchase_invoice_date (invoice_date),
-    KEY idx_purchase_invoice_seller_tax_id (seller_tax_id),
-    KEY idx_purchase_invoice_source (source_hash, source_page)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-COMMENT='进项电子发票商品明细表；按发票号码执行整单覆盖式增量导入';
+COMMENT='报关资料商品明细表；同合同多份文件独立保存，匹配后以18位报关单号+项号唯一';
 
 CREATE TABLE IF NOT EXISTS purchase_invoice_inventory (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '发票商品库存批次自增主键',
@@ -207,8 +215,9 @@ CREATE TABLE IF NOT EXISTS purchase_invoice_inventory (
     seller_tax_id VARCHAR(50) NOT NULL COMMENT '销售方统一社会信用代码或纳税人识别号',
     item_sequence INT NOT NULL COMMENT '商品在发票中的序号，从1开始',
     project_name VARCHAR(1000) NOT NULL COMMENT '发票项目名称',
-    specification VARCHAR(500) NOT NULL COMMENT '发票规格型号，作为库存SKU原始值',
-    normalized_sku VARCHAR(500) NOT NULL COMMENT '去空格并转大写后的SKU；与报关商品规格精确匹配',
+    specification VARCHAR(500) NOT NULL COMMENT '库存匹配值；精确库存保存SKU，通用品名库存保存发票品名',
+    normalized_sku VARCHAR(500) NOT NULL COMMENT '去空格并转大写后的库存匹配值',
+    inventory_match_type VARCHAR(20) NOT NULL DEFAULT 'SKU' COMMENT '库存匹配类型：SKU精确规格或PRODUCT_NAME通用品名',
     unit VARCHAR(50) NOT NULL COMMENT '发票商品单位；与报关商品计量单位精确匹配',
     original_quantity DECIMAL(20,6) NOT NULL COMMENT '该发票商品原始入库数量',
     available_quantity DECIMAL(20,6) NOT NULL COMMENT '尚未被最终申报文件占用的可用数量',
@@ -218,16 +227,17 @@ CREATE TABLE IF NOT EXISTS purchase_invoice_inventory (
     tax_rate VARCHAR(30) NOT NULL COMMENT '发票税率原始值，例如13%',
     original_tax_amount DECIMAL(20,2) NOT NULL COMMENT '该发票商品原始税额',
     available_tax_amount DECIMAL(20,2) NOT NULL COMMENT '尚未分配的税额，用于分摊时控制舍入差异',
-    source_hash CHAR(64) NOT NULL COMMENT '来源PDF文件SHA-256哈希',
+    source_hash CHAR(64) NOT NULL COMMENT '来源采购发票汇总Excel的SHA-256哈希',
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '库存批次首次创建时间',
     updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '库存批次最近更新时间或扣减时间',
     PRIMARY KEY (id),
     UNIQUE KEY uk_inventory_invoice_item (invoice_no, item_sequence),
     KEY idx_inventory_fifo (normalized_sku, unit, invoice_date, invoice_no, item_sequence),
+    KEY idx_inventory_generic_fifo (inventory_match_type, normalized_sku, unit, invoice_date, invoice_no, item_sequence),
     KEY idx_inventory_available (available_quantity),
     KEY idx_inventory_seller (seller_tax_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
-COMMENT='进项发票商品FIFO库存明细表；每个发票商品行形成一个可扣减库存批次';
+COMMENT='采购发票汇总FIFO库存明细表；每个有效发票商品行形成一个可扣减库存批次';
 
 CREATE TABLE IF NOT EXISTS purchase_inventory_allocations (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT 'FIFO库存扣减流水自增主键',
@@ -249,3 +259,396 @@ CREATE TABLE IF NOT EXISTS purchase_inventory_allocations (
     CONSTRAINT fk_allocation_inventory FOREIGN KEY (inventory_id) REFERENCES purchase_invoice_inventory(id) ON DELETE RESTRICT ON UPDATE RESTRICT
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
 COMMENT='出口商品与进项发票库存的FIFO扣减流水；同一出口可由多张发票顺序覆盖';
+
+CREATE TABLE IF NOT EXISTS import_jobs (
+    job_id CHAR(36) NOT NULL COMMENT '导入任务UUID',
+    kind VARCHAR(50) NOT NULL COMMENT '任务类型，例如 customs_folder_import',
+    status VARCHAR(30) NOT NULL COMMENT '任务状态：queued/running/completed/completed_with_errors/failed',
+    created_at VARCHAR(30) NOT NULL COMMENT '任务创建时间',
+    started_at VARCHAR(30) NULL COMMENT '任务开始时间',
+    completed_at VARCHAR(30) NULL COMMENT '任务完成时间',
+    total_files INT NOT NULL DEFAULT 0 COMMENT '待处理文件数',
+    processed_files INT NOT NULL DEFAULT 0 COMMENT '已处理文件数',
+    succeeded_files INT NOT NULL DEFAULT 0 COMMENT '成功文件数',
+    failed_files INT NOT NULL DEFAULT 0 COMMENT '失败文件数',
+    skipped_file_count INT NOT NULL DEFAULT 0 COMMENT '跳过文件数',
+    current_file VARCHAR(500) NULL COMMENT '当前处理文件名',
+    processed_rows INT NOT NULL DEFAULT 0 COMMENT '累计处理行数',
+    inserted_rows INT NOT NULL DEFAULT 0 COMMENT '累计插入行数',
+    updated_rows INT NOT NULL DEFAULT 0 COMMENT '累计更新行数',
+    replaced_rows INT NOT NULL DEFAULT 0 COMMENT '累计覆盖行数',
+    skipped_files_json JSON NULL COMMENT '跳过文件列表',
+    results_json JSON NULL COMMENT '成功文件处理结果',
+    errors_json JSON NULL COMMENT '失败文件错误列表',
+    fatal_error TEXT NULL COMMENT '任务级致命错误',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '最近更新时间',
+    PRIMARY KEY (job_id),
+    KEY idx_import_jobs_kind_status (kind, status),
+    KEY idx_import_jobs_created_at (created_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='异步文件导入任务状态表；用于服务重启后恢复任务查询';
+
+CREATE TABLE IF NOT EXISTS lingxing_token (
+    id TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '固定单行主键',
+    access_token TEXT NULL COMMENT '领星 access_token',
+    refresh_token TEXT NULL COMMENT '领星 refresh_token',
+    expires_at DATETIME NULL COMMENT 'access_token 过期时间',
+    updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (id),
+    CONSTRAINT ck_lingxing_token_singleton CHECK (id = 1)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='领星 OpenAPI token 持久化表';
+
+CREATE TABLE IF NOT EXISTS ods_lingxing_amz_order_profit_raw (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    sid VARCHAR(32) NULL COMMENT '领星店铺SID',
+    seller_sku VARCHAR(128) NULL COMMENT 'MSKU',
+    raw_json LONGTEXT NOT NULL COMMENT '领星原始JSON',
+    sync_batch_id VARCHAR(64) NULL COMMENT '同步批次ID',
+    source_system VARCHAR(32) NOT NULL DEFAULT 'lingxing' COMMENT '来源系统',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id),
+    KEY idx_ods_amz_profit_month (stat_month),
+    KEY idx_ods_amz_profit_batch (sync_batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='ODS-领星Amazon月度订单利润原始数据';
+
+CREATE TABLE IF NOT EXISTS ods_ebay_monthly_profit_raw (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    source_file_name VARCHAR(255) NULL COMMENT '来源文件名',
+    source_sheet VARCHAR(64) NULL COMMENT '来源Sheet',
+    source_row INT NULL COMMENT '来源行',
+    raw_json LONGTEXT NOT NULL COMMENT 'Excel原始行JSON',
+    import_batch_id VARCHAR(64) NULL COMMENT '导入批次ID',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id),
+    KEY idx_ods_ebay_profit_month (stat_month),
+    KEY idx_ods_ebay_profit_batch (import_batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='ODS-eBay月度利润Excel原始数据';
+
+CREATE TABLE IF NOT EXISTS ods_performance_owner_rule_raw (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    platform VARCHAR(20) NOT NULL COMMENT '平台：amazon/ebay',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    source_file_name VARCHAR(255) NULL COMMENT '来源文件名',
+    source_sheet VARCHAR(64) NULL COMMENT '来源Sheet',
+    source_row INT NULL COMMENT '来源行',
+    raw_json LONGTEXT NOT NULL COMMENT '负责人规则原始行JSON',
+    import_batch_id VARCHAR(64) NULL COMMENT '导入批次ID',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    PRIMARY KEY (id),
+    KEY idx_ods_rule_platform_month (platform, stat_month),
+    KEY idx_ods_rule_batch (import_batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='ODS-绩效负责人规则Excel原始数据';
+
+CREATE TABLE IF NOT EXISTS dwd_amz_monthly_order_profit (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    sid VARCHAR(32) NOT NULL COMMENT '领星店铺SID',
+    seller_sku VARCHAR(128) NOT NULL COMMENT 'MSKU',
+    local_sku VARCHAR(255) NULL COMMENT '本地SKU',
+    asin VARCHAR(32) NULL COMMENT 'ASIN',
+    country VARCHAR(64) NULL COMMENT '国家',
+    currency_code VARCHAR(16) NOT NULL DEFAULT 'CNY' COMMENT '币种',
+    gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '毛利润',
+    amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '销售额',
+    refund_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '退款金额',
+    net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '净销售额',
+    principal_names VARCHAR(1000) NULL COMMENT '领星原始Listing负责人',
+    raw_json LONGTEXT NULL COMMENT '接口单条完整原始JSON',
+    sync_batch_id VARCHAR(64) NULL COMMENT '同步批次ID',
+    sync_time DATETIME NULL COMMENT '同步时间',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_dwd_amz_profit_month_sid_sku (stat_month, sid, seller_sku),
+    KEY idx_dwd_amz_profit_month_gross (stat_month, gross_profit),
+    KEY idx_dwd_amz_profit_sku (local_sku),
+    KEY idx_dwd_amz_profit_asin (asin)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWD-Amazon月度订单利润清洗明细';
+
+CREATE TABLE IF NOT EXISTS dwd_ebay_monthly_profit (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    sku VARCHAR(255) NOT NULL COMMENT 'SKU',
+    brand_code VARCHAR(64) NOT NULL COMMENT '品牌码',
+    image_url VARCHAR(1000) NULL COMMENT '图片',
+    multi_variant VARCHAR(32) NULL COMMENT '是否多属性',
+    gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '利润',
+    product_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '商品销售额',
+    receivable_shipping_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '应收运费',
+    sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '销售额=商品销售额+应收运费',
+    refund_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '退款金额',
+    net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '净销售额',
+    source_file_name VARCHAR(255) NULL COMMENT '来源文件名',
+    source_sheet VARCHAR(64) NULL COMMENT '来源Sheet',
+    source_row INT NULL COMMENT '来源行',
+    import_batch_id VARCHAR(64) NULL COMMENT '导入批次ID',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (id),
+    KEY idx_dwd_ebay_profit_month (stat_month),
+    KEY idx_dwd_ebay_profit_brand (stat_month, brand_code),
+    KEY idx_dwd_ebay_profit_sku (sku)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWD-eBay月度利润清洗明细';
+
+CREATE TABLE IF NOT EXISTS dwd_performance_owner_rule (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    platform VARCHAR(20) NOT NULL COMMENT '平台：amazon/ebay',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    group_code VARCHAR(16) NOT NULL DEFAULT '' COMMENT '组别：EU/US1/US2，eBay为空',
+    rule_type VARCHAR(32) NOT NULL COMMENT '规则类型：BRAND/OTH_CODE/STORE/EBAY_BRAND',
+    match_key VARCHAR(200) NOT NULL COMMENT '匹配键',
+    principal_name VARCHAR(100) NOT NULL COMMENT '负责人',
+    source_file_name VARCHAR(255) NULL COMMENT '来源文件名',
+    source_sheet VARCHAR(64) NULL COMMENT '来源Sheet',
+    source_row INT NULL COMMENT '来源行',
+    import_batch_id VARCHAR(64) NULL COMMENT '导入批次ID',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_dwd_perf_rule (platform, stat_month, group_code, rule_type, match_key),
+    KEY idx_dwd_perf_rule_owner (platform, stat_month, principal_name)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWD-绩效负责人月度匹配规则';
+
+CREATE TABLE IF NOT EXISTS dws_amz_performance_ranking (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    principal_name VARCHAR(200) NOT NULL COMMENT '负责人',
+    gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '毛利润',
+    amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '销售额',
+    refund_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '退款金额',
+    net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '净销售额',
+    source_rows INT NOT NULL DEFAULT 0 COMMENT '参与计算源行数',
+    matched_rows INT NOT NULL DEFAULT 0 COMMENT '有明确负责人行数',
+    unmatched_rows INT NOT NULL DEFAULT 0 COMMENT '未分配行数',
+    missing_shop_rows INT NOT NULL DEFAULT 0 COMMENT '缺店铺映射行数',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_dws_amz_perf_month_owner (stat_month, principal_name),
+    KEY idx_dws_amz_perf_month_gross (stat_month, gross_profit),
+    KEY idx_dws_amz_perf_month_net (stat_month, net_sales_amount)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWS-Amazon负责人月度绩效排名';
+
+CREATE TABLE IF NOT EXISTS dws_ebay_performance_ranking (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    principal_name VARCHAR(200) NOT NULL COMMENT '负责人',
+    gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '毛利润',
+    sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '销售额',
+    refund_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '退款金额',
+    net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '净销售额',
+    source_rows INT NOT NULL DEFAULT 0 COMMENT '源行数',
+    matched_rows INT NOT NULL DEFAULT 0 COMMENT '有明确负责人行数',
+    unmatched_rows INT NOT NULL DEFAULT 0 COMMENT '未分配行数',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_dws_ebay_perf_month_owner (stat_month, principal_name),
+    KEY idx_dws_ebay_perf_month_gross (stat_month, gross_profit),
+    KEY idx_dws_ebay_perf_month_net (stat_month, net_sales_amount)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWS-eBay负责人月度绩效排名';
+
+CREATE TABLE IF NOT EXISTS dws_combined_performance_ranking (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份YYYY-MM',
+    principal_name VARCHAR(200) NOT NULL COMMENT '负责人',
+    gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '综合毛利润',
+    net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT '综合净销售额',
+    amz_gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT 'Amazon毛利润',
+    amz_net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT 'Amazon净销售额',
+    ebay_gross_profit DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT 'eBay毛利润',
+    ebay_net_sales_amount DECIMAL(20,6) NOT NULL DEFAULT 0 COMMENT 'eBay净销售额',
+    partial TINYINT NOT NULL DEFAULT 0 COMMENT '是否单平台临时结果',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_dws_combined_perf_month_owner (stat_month, principal_name),
+    KEY idx_dws_combined_perf_month_gross (stat_month, gross_profit),
+    KEY idx_dws_combined_perf_month_net (stat_month, net_sales_amount)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWS-AMZ与eBay综合负责人月度绩效排名';
+
+CREATE TABLE IF NOT EXISTS performance_import_batch (
+    batch_id VARCHAR(64) NOT NULL COMMENT '导入批次ID',
+    import_type VARCHAR(40) NOT NULL COMMENT '导入类型',
+    platform VARCHAR(20) NOT NULL COMMENT '平台',
+    stat_month CHAR(7) NULL COMMENT '统计月份',
+    source_file_name VARCHAR(255) NULL COMMENT '来源文件名',
+    file_hash CHAR(64) NULL COMMENT '文件SHA256',
+    idempotency_key VARCHAR(200) NULL COMMENT '幂等键',
+    status VARCHAR(20) NOT NULL COMMENT '状态',
+    total_rows INT NOT NULL DEFAULT 0 COMMENT '总行数',
+    inserted_rows INT NOT NULL DEFAULT 0 COMMENT '插入行数',
+    updated_rows INT NOT NULL DEFAULT 0 COMMENT '更新行数',
+    skipped_rows INT NOT NULL DEFAULT 0 COMMENT '跳过行数',
+    operator VARCHAR(64) NULL COMMENT '操作人',
+    request_id VARCHAR(64) NULL COMMENT '请求ID',
+    error_message TEXT NULL COMMENT '错误摘要',
+    started_at DATETIME NULL COMMENT '开始时间',
+    completed_at DATETIME NULL COMMENT '完成时间',
+    PRIMARY KEY (batch_id),
+    UNIQUE KEY uk_perf_import_file (import_type, platform, stat_month, file_hash),
+    KEY idx_perf_import_month (platform, stat_month),
+    KEY idx_perf_import_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='绩效导入批次审计表';
+
+CREATE TABLE IF NOT EXISTS performance_refresh_run (
+    refresh_id VARCHAR(64) NOT NULL COMMENT '刷新ID',
+    stat_month CHAR(7) NOT NULL COMMENT '统计月份',
+    platform VARCHAR(20) NOT NULL COMMENT '平台：amazon/ebay/combined',
+    status VARCHAR(20) NOT NULL COMMENT '状态',
+    partial TINYINT NOT NULL DEFAULT 0 COMMENT '是否单平台临时结果',
+    source_rows INT NOT NULL DEFAULT 0 COMMENT '源行数',
+    matched_rows INT NOT NULL DEFAULT 0 COMMENT '匹配行数',
+    unmatched_rows INT NOT NULL DEFAULT 0 COMMENT '未分配行数',
+    missing_shop_rows INT NOT NULL DEFAULT 0 COMMENT '缺店铺行数',
+    amz_profit_rows INT NOT NULL DEFAULT 0 COMMENT 'AMZ利润行数',
+    ebay_profit_rows INT NOT NULL DEFAULT 0 COMMENT 'eBay利润行数',
+    amz_ranking_rows INT NOT NULL DEFAULT 0 COMMENT 'AMZ排名行数',
+    ebay_ranking_rows INT NOT NULL DEFAULT 0 COMMENT 'eBay排名行数',
+    combined_ranking_rows INT NOT NULL DEFAULT 0 COMMENT '综合排名行数',
+    trigger_source VARCHAR(40) NULL COMMENT '触发来源',
+    request_id VARCHAR(64) NULL COMMENT '请求ID',
+    error_message TEXT NULL COMMENT '错误摘要',
+    started_at DATETIME NULL COMMENT '开始时间',
+    completed_at DATETIME NULL COMMENT '完成时间',
+    PRIMARY KEY (refresh_id),
+    KEY idx_perf_refresh_month_platform (stat_month, platform),
+    KEY idx_perf_refresh_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='绩效刷新运行记录表';
+
+CREATE TABLE IF NOT EXISTS scheduler_task (
+    task_code VARCHAR(80) NOT NULL COMMENT '任务编码',
+    task_name VARCHAR(200) NOT NULL COMMENT '任务名称',
+    cron_expression VARCHAR(100) NOT NULL COMMENT 'Cron表达式',
+    enabled TINYINT NOT NULL DEFAULT 1 COMMENT '是否启用',
+    description VARCHAR(1000) NULL COMMENT '说明',
+    last_run_at DATETIME NULL COMMENT '最近运行时间',
+    next_run_at DATETIME NULL COMMENT '下次运行时间',
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '修改时间',
+    PRIMARY KEY (task_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='内部定时任务定义表';
+
+CREATE TABLE IF NOT EXISTS scheduler_task_run (
+    run_id VARCHAR(64) NOT NULL COMMENT '运行ID',
+    task_code VARCHAR(80) NOT NULL COMMENT '任务编码',
+    status VARCHAR(20) NOT NULL COMMENT '状态',
+    stat_month CHAR(7) NULL COMMENT '统计月份',
+    trigger_type VARCHAR(40) NOT NULL COMMENT '触发类型：scheduler/manual',
+    source_rows INT NOT NULL DEFAULT 0 COMMENT '源行数',
+    sync_batch_id VARCHAR(64) NULL COMMENT 'ODS同步批次ID',
+    extract_rows INT NOT NULL DEFAULT 0 COMMENT '领星抽取行数',
+    ods_rows INT NOT NULL DEFAULT 0 COMMENT 'ODS追加行数',
+    inserted_rows INT NOT NULL DEFAULT 0 COMMENT '插入行数',
+    updated_rows INT NOT NULL DEFAULT 0 COMMENT '更新行数',
+    deleted_rows INT NOT NULL DEFAULT 0 COMMENT '整月替换删除行数',
+    skipped_rows INT NOT NULL DEFAULT 0 COMMENT '无效或重复跳过行数',
+    amz_ranking_rows INT NOT NULL DEFAULT 0 COMMENT 'AMZ排名行数',
+    combined_ranking_rows INT NOT NULL DEFAULT 0 COMMENT '综合排名行数',
+    etl_stage VARCHAR(32) NULL COMMENT '当前或失败阶段',
+    error_message TEXT NULL COMMENT '错误摘要',
+    request_id VARCHAR(64) NULL COMMENT '请求ID',
+    started_at DATETIME NULL COMMENT '开始时间',
+    completed_at DATETIME NULL COMMENT '完成时间',
+    PRIMARY KEY (run_id),
+    KEY idx_scheduler_run_task (task_code, started_at),
+    KEY idx_scheduler_run_status (status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='内部定时任务运行记录表';
+
+CREATE TABLE IF NOT EXISTS ods_lingxing_amz_fba_inventory_raw (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    pull_month CHAR(7) NOT NULL,
+    sync_batch_id VARCHAR(64) NOT NULL,
+    source_offset INT NOT NULL DEFAULT 0,
+    source_row_no INT NOT NULL DEFAULT 0,
+    sid VARCHAR(32) NULL,
+    seller_sku VARCHAR(255) NULL,
+    raw_json LONGTEXT NOT NULL,
+    pulled_at DATETIME NOT NULL,
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_fba_ods_month (pull_month),
+    KEY idx_fba_ods_batch (sync_batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='ODS-领星Amazon FBA库存原始月度批次';
+
+CREATE TABLE IF NOT EXISTS dwd_amz_fba_inventory_monthly_snapshot (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    pull_month CHAR(7) NOT NULL,
+    sync_batch_id VARCHAR(64) NOT NULL,
+    sid VARCHAR(32) NULL,
+    store_name VARCHAR(255) NULL,
+    seller_group_name VARCHAR(255) NULL,
+    warehouse_name VARCHAR(255) NULL,
+    asin VARCHAR(64) NULL,
+    seller_sku VARCHAR(255) NULL,
+    fnsku VARCHAR(255) NULL,
+    sku VARCHAR(255) NULL,
+    product_name VARCHAR(1000) NULL,
+    group_code VARCHAR(20) NOT NULL,
+    region_code VARCHAR(10) NOT NULL,
+    region_name VARCHAR(20) NOT NULL,
+    group_match_source VARCHAR(32) NOT NULL,
+    inventory_0_90_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_0_90_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_91_180_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_91_180_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_181_270_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_181_270_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_271_365_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_271_365_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_365_plus_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_365_plus_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_181_plus_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_181_plus_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    total_inventory_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    total_inventory_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    pulled_at DATETIME NOT NULL,
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    KEY idx_fba_dwd_month_group (pull_month,group_code),
+    KEY idx_fba_dwd_month_sid (pull_month,sid),
+    KEY idx_fba_dwd_batch (sync_batch_id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWD-Amazon FBA库存标准化月度快照';
+
+CREATE TABLE IF NOT EXISTS dws_amz_fba_inventory_age_group (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    pull_month CHAR(7) NOT NULL,
+    region_code VARCHAR(10) NOT NULL,
+    region_name VARCHAR(20) NOT NULL,
+    group_code VARCHAR(20) NOT NULL,
+    group_name VARCHAR(50) NOT NULL,
+    shop_count INT NOT NULL DEFAULT 0,
+    source_row_count INT NOT NULL DEFAULT 0,
+    inventory_0_90_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_0_90_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_91_180_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_91_180_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_181_plus_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    inventory_181_plus_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    total_inventory_qty DECIMAL(24,6) NOT NULL DEFAULT 0,
+    total_inventory_cost DECIMAL(24,6) NOT NULL DEFAULT 0,
+    pulled_at DATETIME NOT NULL,
+    create_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    update_time DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (id),
+    UNIQUE KEY uk_fba_dws_month_group (pull_month,group_code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+COMMENT='DWS-Amazon FBA库龄分组汇总';

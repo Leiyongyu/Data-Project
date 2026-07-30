@@ -6,7 +6,7 @@ from typing import Any
 from uuid import uuid4
 
 from backend.database import db_connection, init_database
-from backend.inventory_service import ensure_fifo_allocations
+from backend.services.inventory_service import ensure_fifo_allocations
 
 
 CUSTOMS_NO_PATTERN = re.compile(r"^\d{18}$")
@@ -14,7 +14,15 @@ MONTH_PATTERN = re.compile(r"^\d{6}$")
 BATCH_PATTERN = re.compile(r"^\d{1,3}$")
 
 
-def normalize_assignment(declaration_month: str, declaration_batch: str) -> tuple[str, str]:
+class CustomsAllocationErrors(ValueError):
+    def __init__(self, errors: list[dict[str, Any]]):
+        self.errors = errors
+        super().__init__("\n".join(str(item["error"]) for item in errors))
+
+
+def normalize_assignment(
+    declaration_month: str, declaration_batch: str
+) -> tuple[str, str]:
     month = str(declaration_month or "").strip()
     batch_input = str(declaration_batch or "").strip()
     if not MONTH_PATTERN.fullmatch(month):
@@ -35,82 +43,97 @@ def normalize_assignment(declaration_month: str, declaration_batch: str) -> tupl
 
 
 def list_customs_declaration_options() -> list[dict[str, Any]]:
+    """列出回款表中的18位报关单，并标记其报关资料是否完整、是否可生成。"""
     init_database()
     with db_connection() as connection:
         with connection.cursor() as cursor:
             cursor.execute(
-                "SELECT customs_declaration_no, MIN(contract_no) AS contract_no, "
-                "MIN(invoice_no) AS invoice_no, MIN(declaration_date) AS declaration_date, "
-                "MIN(export_date) AS export_date, "
-                "COUNT(*) AS item_count, MIN(declaration_month) AS declaration_month, "
-                "MIN(declaration_batch) AS declaration_batch, "
-                "SUM(CASE WHEN correlation_no IS NOT NULL THEN 1 ELSE 0 END) AS assigned_count "
-                "FROM customs_declaration_items "
-                "WHERE customs_declaration_no IS NOT NULL AND customs_declaration_no <> '' "
-                "GROUP BY customs_declaration_no "
-                "ORDER BY declaration_date DESC, customs_declaration_no DESC"
+                "SELECT r.customs_declaration_no, r.contract_no, r.export_date, "
+                "MIN(c.invoice_no) AS invoice_no, COUNT(DISTINCT c.id) AS item_count, "
+                "MAX(c.document_total_usd) AS document_total_usd, "
+                "COUNT(DISTINCT e.id) AS generated_count, "
+                "(SELECT COUNT(DISTINCT r2.contract_no) "
+                " FROM foreign_exchange_receipts r2 "
+                " WHERE r2.customs_declaration_no = r.customs_declaration_no"
+                ") AS contract_count "
+                "FROM foreign_exchange_receipts r "
+                "LEFT JOIN customs_declaration_items c "
+                "ON c.customs_declaration_no = r.customs_declaration_no "
+                "AND c.customs_match_status = 'MATCHED' "
+                "LEFT JOIN tax_refund_export_details e "
+                "ON LEFT(e.customs_declaration_no, 18) = r.customs_declaration_no "
+                "AND e.uploaded_file_name LIKE '报关资料生成:%%' "
+                "WHERE r.customs_declaration_no REGEXP '^[0-9]{18}$' "
+                "GROUP BY r.customs_declaration_no, r.contract_no, r.export_date "
+                "ORDER BY r.export_date DESC, r.customs_declaration_no DESC"
             )
             rows = cursor.fetchall()
     for row in rows:
-        if row.get("declaration_date"):
-            row["declaration_date"] = row["declaration_date"].isoformat()
         if row.get("export_date"):
             row["export_date"] = row["export_date"].isoformat()
         row["item_count"] = int(row["item_count"])
-        row["assigned_count"] = int(row["assigned_count"])
-        row["converted"] = row["assigned_count"] == row["item_count"]
+        row["generated_count"] = int(row["generated_count"])
+        row["contract_count"] = int(row["contract_count"])
+        row["has_customs_data"] = row["item_count"] > 0
+        row["ambiguous_contract"] = row["contract_count"] > 1
+        row["selectable"] = row["has_customs_data"] and not row["ambiguous_contract"]
+        row["converted"] = row["generated_count"] > 0
+        row["customs_match_status"] = (
+            "MATCHED" if row["has_customs_data"] else "UNMATCHED"
+        )
     return rows
+
+
+def item_number(row: dict[str, Any]) -> int:
+    try:
+        value = int(str(row.get("item_no") or "").strip())
+    except ValueError as exc:
+        raise ValueError(f"商品项号不是有效数字：{row.get('item_no')}") from exc
+    if value < 1 or value > 999:
+        raise ValueError(f"商品项号{value}无法补足为三位报关单商品项号")
+    return value
 
 
 def build_export_records(
     customs_rows: list[dict[str, Any]],
+    customs_no: str,
+    export_date,
     declaration_month: str,
     declaration_batch: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    existing_sequences: dict[str, str],
+    next_sequence: int,
+) -> list[dict[str, Any]]:
     month, batch = normalize_assignment(declaration_month, declaration_batch)
     if not customs_rows:
-        raise ValueError("未找到该报关单号对应的商品明细")
+        raise ValueError("该报关单合同未找到报关商品明细")
 
     upload_batch_id = str(uuid4())
     export_records: list[dict[str, Any]] = []
-    assignments: list[dict[str, str]] = []
     seen_items: set[int] = set()
     for row in customs_rows:
-        customs_no = str(row.get("customs_declaration_no") or "").strip()
-        if not CUSTOMS_NO_PATTERN.fullmatch(customs_no):
-            raise ValueError(f"报关单号必须是18位数字，当前值为：{customs_no or '空'}")
-        try:
-            item_number = int(str(row.get("item_no") or "").strip())
-        except ValueError as exc:
-            raise ValueError(f"商品项号不是有效数字：{row.get('item_no')}") from exc
-        if item_number < 1 or item_number > 999:
-            raise ValueError(f"商品项号{item_number}无法补足为三位报关单商品项号")
-        if item_number in seen_items:
-            raise ValueError(f"报关单内存在重复商品项号：{item_number}")
-        seen_items.add(item_number)
-
-        sequence_no = str(item_number).zfill(8)
+        item = item_number(row)
+        if item in seen_items:
+            raise ValueError(f"报关单合同内存在重复商品项号：{item}")
+        seen_items.add(item)
+        export_customs_no = f"{customs_no}{item:03d}"
+        sequence_no = existing_sequences.get(export_customs_no)
+        if not sequence_no:
+            sequence_no = str(next_sequence).zfill(8)
+            next_sequence += 1
         correlation_no = f"{month}{batch}{sequence_no}"
-        export_customs_no = f"{customs_no}{str(item_number).zfill(3)}"
+
         quantity = row.get("quantity_value")
-        quantity_unit = str(row.get("quantity_unit") or "").strip()
+        unit = str(row.get("quantity_unit") or "").strip()
         total_price = row.get("total_price")
         currency = str(row.get("currency") or "").strip().upper()
-        if quantity is None or not quantity_unit:
-            raise ValueError(
-                f"商品项号{item_number}的数量及单位未正确拆分，请重新上传报关资料"
-            )
+        if quantity is None or not unit:
+            raise ValueError(f"商品项号{item}的数量及单位未正确拆分")
         if total_price is None or currency != "USD":
-            raise ValueError(
-                f"商品项号{item_number}的总价或币制无效；美元离岸价只接受USD总价"
-            )
-        export_date = row.get("export_date")
-        if export_date is None:
-            raise ValueError(
-                f"报关单{customs_no}尚未匹配出口日期，请先上传报关单出口日期Excel"
-            )
-        if not row.get("invoice_no") or not row.get("product_code") or not row.get("product_name"):
-            raise ValueError(f"商品项号{item_number}缺少发票号、商品代码或商品名称")
+            raise ValueError(f"商品项号{item}的总价或币制无效，只接受USD总价")
+        if not row.get("invoice_no") or not row.get("product_code") or not row.get(
+            "product_name"
+        ):
+            raise ValueError(f"商品项号{item}缺少发票号、商品代码或商品名称")
 
         export_records.append(
             {
@@ -125,7 +148,7 @@ def build_export_records(
                 "export_date": export_date,
                 "export_product_code": row["product_code"],
                 "export_product_name": row["product_name"],
-                "measurement_unit": quantity_unit,
+                "measurement_unit": unit,
                 "export_quantity": quantity,
                 "fob_value_usd": total_price,
                 "declared_product_code": None,
@@ -136,20 +159,10 @@ def build_export_records(
                 "source_hash": row["source_hash"],
                 "source_sheet": row["source_sheet"],
                 "source_row": row["source_row"],
+                "_inventory_sku": row.get("specification"),
             }
         )
-        assignments.append(
-            {
-                "id": str(row["id"]),
-                "declaration_month": month,
-                "declaration_batch": batch,
-                "sequence_no": sequence_no,
-                "correlation_no": correlation_no,
-                "export_customs_no": export_customs_no,
-                "old_correlation_no": str(row.get("correlation_no") or ""),
-            }
-        )
-    return export_records, assignments
+    return export_records
 
 
 def convert_customs_declaration_to_export_details(
@@ -162,71 +175,104 @@ def convert_customs_declaration_to_export_details(
         raise ValueError("请选择一个有效的18位报关单号")
     month, batch = normalize_assignment(declaration_month, declaration_batch)
     init_database()
-    inserted_rows = 0
-    updated_rows = 0
-    allocation_stats: dict[str, Any] = {}
+
     with db_connection() as connection:
         try:
             with connection.cursor() as cursor:
                 cursor.execute(
+                    "SELECT contract_no, export_date FROM foreign_exchange_receipts "
+                    "WHERE customs_declaration_no = %s",
+                    (customs_no,),
+                )
+                receipt_rows = cursor.fetchall()
+                contracts = {str(row["contract_no"]).strip() for row in receipt_rows}
+                dates = {row["export_date"] for row in receipt_rows if row["export_date"]}
+                if len(contracts) != 1:
+                    raise ValueError(f"报关单{customs_no}无法确定唯一合同协议号")
+                if len(dates) > 1:
+                    raise ValueError(f"报关单{customs_no}对应多个出口日期")
+                contract_no = next(iter(contracts))
+                export_date = next(iter(dates), None)
+
+                cursor.execute(
                     "SELECT * FROM customs_declaration_items "
                     "WHERE customs_declaration_no = %s "
+                    "AND customs_match_status = 'MATCHED' "
                     "ORDER BY CAST(item_no AS UNSIGNED), id",
                     (customs_no,),
                 )
                 customs_rows = cursor.fetchall()
-                export_records, assignments = build_export_records(customs_rows, month, batch)
-
-                correlations = [record["correlation_no"] for record in export_records]
-                placeholders = ", ".join(["%s"] * len(correlations))
+                if not customs_rows:
+                    raise ValueError(
+                        f"报关单{customs_no}没有唯一匹配的报关Excel；"
+                        "请核对该文件商品总价是否等于回款表报关合同金额"
+                    )
                 cursor.execute(
-                    "SELECT correlation_no, customs_declaration_no "
-                    f"FROM tax_refund_export_details WHERE correlation_no IN ({placeholders})",
-                    correlations,
+                    "SELECT id, customs_declaration_no, declaration_month, "
+                    "declaration_batch, sequence_no "
+                    "FROM tax_refund_export_details "
+                    "WHERE LEFT(customs_declaration_no, 18) = %s "
+                    "AND uploaded_file_name LIKE '报关资料生成:%%' FOR UPDATE",
+                    (customs_no,),
                 )
-                existing = {row["correlation_no"]: row for row in cursor.fetchall()}
-                for record in export_records:
-                    current = existing.get(record["correlation_no"])
-                    if current and current["customs_declaration_no"] != record["customs_declaration_no"]:
-                        raise ValueError(
-                            f"关联号{record['correlation_no']}已属于报关单商品"
-                            f"{current['customs_declaration_no']}，不能覆盖为"
-                            f"{record['customs_declaration_no']}"
-                        )
+                existing_rows = cursor.fetchall()
+                existing_by_customs = {
+                    row["customs_declaration_no"]: row for row in existing_rows
+                }
+                existing_sequences = {
+                    row["customs_declaration_no"]: row["sequence_no"]
+                    for row in existing_rows
+                    if row["declaration_month"] == month
+                    and row["declaration_batch"] == batch
+                }
+                cursor.execute(
+                    "SELECT MAX(CAST(sequence_no AS UNSIGNED)) AS max_sequence "
+                    "FROM tax_refund_export_details "
+                    "WHERE declaration_month = %s AND declaration_batch = %s",
+                    (month, batch),
+                )
+                next_sequence = int(cursor.fetchone()["max_sequence"] or 0) + 1
+                records = build_export_records(
+                    customs_rows,
+                    customs_no,
+                    export_date,
+                    month,
+                    batch,
+                    existing_sequences,
+                    next_sequence,
+                )
+                incoming_customs_numbers = {
+                    record["customs_declaration_no"] for record in records
+                }
+                stale = set(existing_by_customs) - incoming_customs_numbers
+                if stale:
+                    raise ValueError(
+                        "该报关单以前生成过、但本次报关Excel已缺少商品项："
+                        + "、".join(sorted(stale))
+                        + "；为避免误删库存扣减，请先核对源文件"
+                    )
 
-                columns = list(export_records[0])
+                columns = [key for key in records[0] if not key.startswith("_")]
                 quoted_columns = ", ".join(f"`{column}`" for column in columns)
                 value_placeholders = ", ".join(["%s"] * len(columns))
-                export_customs_numbers = [
-                    record["customs_declaration_no"] for record in export_records
-                ]
-                customs_placeholders = ", ".join(["%s"] * len(export_customs_numbers))
-                cursor.execute(
-                    "SELECT id, customs_declaration_no, correlation_no "
-                    "FROM tax_refund_export_details "
-                    f"WHERE customs_declaration_no IN ({customs_placeholders}) "
-                    "AND uploaded_file_name LIKE '报关资料生成:%%' FOR UPDATE",
-                    export_customs_numbers,
-                )
-                generated_by_customs = {
-                    row["customs_declaration_no"]: row for row in cursor.fetchall()
-                }
                 update_sql = ", ".join(f"`{column}` = %s" for column in columns)
                 export_ids: list[int] = []
-                for record in export_records:
-                    previous = generated_by_customs.get(record["customs_declaration_no"])
+                inserted_rows = 0
+                updated_rows = 0
+                for record in records:
+                    current = existing_by_customs.get(record["customs_declaration_no"])
                     values = tuple(record[column] for column in columns)
-                    if previous:
+                    if current:
                         cursor.execute(
                             f"UPDATE tax_refund_export_details SET {update_sql} WHERE id = %s",
-                            (*values, previous["id"]),
+                            (*values, current["id"]),
                         )
                         cursor.execute(
                             "UPDATE purchase_inventory_allocations SET correlation_no = %s "
                             "WHERE export_detail_id = %s",
-                            (record["correlation_no"], previous["id"]),
+                            (record["correlation_no"], current["id"]),
                         )
-                        export_ids.append(int(previous["id"]))
+                        export_ids.append(int(current["id"]))
                         updated_rows += 1
                     else:
                         cursor.execute(
@@ -236,45 +282,27 @@ def convert_customs_declaration_to_export_details(
                         )
                         export_ids.append(int(cursor.lastrowid))
                         inserted_rows += 1
-                cursor.executemany(
-                    "UPDATE customs_declaration_items SET declaration_month = %s, "
-                    "declaration_batch = %s, sequence_no = %s, correlation_no = %s "
-                    "WHERE id = %s",
-                    [
-                        (
-                            assignment["declaration_month"],
-                            assignment["declaration_batch"],
-                            assignment["sequence_no"],
-                            assignment["correlation_no"],
-                            assignment["id"],
-                        )
-                        for assignment in assignments
-                    ],
-                )
-                export_by_customs = {
-                    record["customs_declaration_no"]: record for record in export_records
-                }
-                specification_by_customs = {
-                    f"{customs_no}{str(int(row['item_no'])).zfill(3)}": row["specification"]
-                    for row in customs_rows
-                }
+
                 id_placeholders = ", ".join(["%s"] * len(export_ids))
                 cursor.execute(
                     "SELECT * FROM tax_refund_export_details "
-                    f"WHERE id IN ({id_placeholders}) ORDER BY correlation_no FOR UPDATE",
+                    f"WHERE id IN ({id_placeholders}) ORDER BY sequence_no FOR UPDATE",
                     export_ids,
                 )
                 fifo_exports = cursor.fetchall()
+                sku_by_customs = {
+                    record["customs_declaration_no"]: record["_inventory_sku"]
+                    for record in records
+                }
                 for export_row in fifo_exports:
-                    full_customs_no = export_row["customs_declaration_no"]
-                    export_row["inventory_sku"] = specification_by_customs.get(
-                        full_customs_no
-                    )
-                    if full_customs_no not in export_by_customs:
-                        raise ValueError(f"未找到出口商品{full_customs_no}对应的报关商品明细")
+                    export_row["inventory_sku"] = sku_by_customs[
+                        export_row["customs_declaration_no"]
+                    ]
                 allocation_stats = ensure_fifo_allocations(
-                    cursor, fifo_exports, str(uuid4())
+                    cursor, fifo_exports, str(uuid4()), collect_errors=True
                 )
+                if allocation_stats["errors"]:
+                    raise CustomsAllocationErrors(allocation_stats["errors"])
             connection.commit()
         except Exception:
             connection.rollback()
@@ -282,11 +310,84 @@ def convert_customs_declaration_to_export_details(
 
     return {
         "customs_declaration_no": customs_no,
+        "contract_no": contract_no,
+        "export_date": export_date,
         "declaration_month": month,
         "declaration_batch": batch,
-        "processed_rows": len(export_records),
-        "inserted_rows": len(export_records) - updated_rows,
+        "processed_rows": len(records),
+        "inserted_rows": inserted_rows,
         "updated_rows": updated_rows,
         **allocation_stats,
+        "table": "tax_refund_export_details",
+    }
+
+
+def convert_customs_declarations_to_export_details(
+    customs_declaration_numbers: list[str],
+    declaration_month: str,
+    declaration_batch: str,
+) -> dict[str, Any]:
+    numbers = list(
+        dict.fromkeys(
+            str(value or "").strip() for value in customs_declaration_numbers
+        )
+    )
+    if not numbers:
+        raise ValueError("请至少选择一张报关单")
+    invalid = [value for value in numbers if not CUSTOMS_NO_PATTERN.fullmatch(value)]
+    if invalid:
+        raise ValueError(f"存在无效18位报关单号：{invalid[0]}")
+    month, batch = normalize_assignment(declaration_month, declaration_batch)
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for number in numbers:
+        try:
+            results.append(
+                convert_customs_declaration_to_export_details(number, month, batch)
+            )
+        except ValueError as exc:
+            allocation_errors = getattr(exc, "errors", None)
+            if allocation_errors:
+                errors.extend(allocation_errors)
+                continue
+            with db_connection() as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT GROUP_CONCAT(DISTINCT contract_no ORDER BY contract_no "
+                        "SEPARATOR '、') AS contract_no "
+                        "FROM customs_declaration_items "
+                        "WHERE customs_declaration_no=%s",
+                        (number,),
+                    )
+                    context = cursor.fetchone() or {}
+            errors.append(
+                {
+                    "customs_declaration_no": number,
+                    "contract_no": context.get("contract_no") or "",
+                    "error": str(exc),
+                }
+            )
+    failed_numbers = {
+        str(error.get("customs_declaration_no") or "") for error in errors
+    }
+    return {
+        "customs_declaration_count": len(numbers),
+        "successful_customs_declaration_count": len(results),
+        "failed_customs_declaration_count": len(failed_numbers),
+        "error_count": len(errors),
+        "customs_declaration_numbers": numbers,
+        "declaration_month": month,
+        "declaration_batch": batch,
+        "processed_rows": sum(result["processed_rows"] for result in results),
+        "inserted_rows": sum(result["inserted_rows"] for result in results),
+        "updated_rows": sum(result["updated_rows"] for result in results),
+        "new_inventory_allocation_rows": sum(
+            result["new_inventory_allocation_rows"] for result in results
+        ),
+        "new_inventory_allocated_quantity": sum(
+            result["new_inventory_allocated_quantity"] for result in results
+        ),
+        "files": results,
+        "errors": errors,
         "table": "tax_refund_export_details",
     }

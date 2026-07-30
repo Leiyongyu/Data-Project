@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from io import BytesIO
@@ -33,6 +34,15 @@ NUMERIC_FIELDS = {
     "settlement_receipt_amount_rmb", "difference_usd",
 }
 DATE_FIELDS = {"export_date", "receipt_date"}
+
+
+def normalize_header(value: Any) -> str:
+    """统一全半角括号、换行和空格，兼容不同月份回款模板的表头写法。"""
+    return (
+        re.sub(r"\s+", "", str(value or ""))
+        .replace("（", "(")
+        .replace("）", ")")
+    )
 
 
 def clean(value: Any) -> Any:
@@ -87,7 +97,12 @@ def parse_receipts_workbook(
     frame = pd.read_excel(
         BytesIO(content), sheet_name="Sheet1", header=0, usecols=range(15), dtype=object
     )
-    missing = set(COLUMNS) - set(frame.columns)
+    frame.columns = [normalize_header(column) for column in frame.columns]
+    normalized_columns = {
+        normalize_header(chinese_name): field_name
+        for chinese_name, field_name in COLUMNS.items()
+    }
+    missing = set(normalized_columns) - set(frame.columns)
     if missing:
         raise ValueError(f"Sheet1缺少必要字段: {', '.join(sorted(missing))}")
 
@@ -103,7 +118,7 @@ def parse_receipts_workbook(
         record: dict[str, Any] = {
             "record_sequence": int(sequence) if sequence is not None else int(frame_index) + 1,
         }
-        for chinese_name, field_name in COLUMNS.items():
+        for chinese_name, field_name in normalized_columns.items():
             value = row.get(chinese_name)
             if field_name in NUMERIC_FIELDS:
                 record[field_name] = number(value)

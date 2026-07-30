@@ -26,6 +26,8 @@ tmp/
 .agents/
 .codex-sheet-qa/
 .codex-template-inspect/
+.codex-mismatch-report/
+outputs/
 
 # Operating system files
 .DS_Store

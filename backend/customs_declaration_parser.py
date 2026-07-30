@@ -11,7 +11,12 @@ from openpyxl import load_workbook
 from openpyxl.worksheet.worksheet import Worksheet
 
 
-PRODUCT_CODE_PATTERN = re.compile(r"^\s*(\d{8,13})\s*(.*)$", re.DOTALL)
+# 商品编码必须直接位于单元格开头；编码后可以紧跟空格、逗号或用途描述。
+# 源文件中的J、B、M等字母前缀视为录入错误，应在上传前修正。
+PRODUCT_CODE_PATTERN = re.compile(
+    r"^\s*(\d{8,13})\s*(.*)$",
+    re.DOTALL,
+)
 ITEM_NO_PATTERN = re.compile(r"^\d+(?:\.0+)?$")
 QUANTITY_UNIT_PATTERN = re.compile(r"^\s*([+-]?[\d,]+(?:\.\d+)?)\s*(.*?)\s*$")
 
@@ -27,6 +32,13 @@ def text(value: Any) -> str | None:
 
 def compact(value: Any) -> str:
     return re.sub(r"\s+", "", text(value) or "").upper()
+
+
+def source_document_key(contract_no: str, file_name: str) -> str:
+    """同一逻辑文件重复上传时整份覆盖；同合同不同文件必须分别保留。"""
+    base_name = file_name.replace("\\", "/").rsplit("/", 1)[-1].strip().lower()
+    identity = f"{contract_no.strip().upper()}|{base_name}"
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 def find_sheet(workbook, expected_name: str) -> Worksheet:
@@ -71,15 +83,20 @@ def split_code_and_use(raw_value: Any, specification: str | None) -> tuple[str, 
     match = PRODUCT_CODE_PATTERN.match(raw_text)
     if not match:
         raise ValueError(f"无法从“{raw_text}”中识别商品编码")
-    product_code, product_use = match.group(1), match.group(2).strip()
+    product_code = match.group(1)
+    product_use = match.group(2).strip().lstrip(",，;；").strip()
     if specification:
         # 源文件常把规格同时附在商品编码描述末尾，拆分后避免用途字段重复保存规格。
-        product_use = re.sub(
-            rf"[\s;；,，]*{re.escape(specification)}\s*$",
-            "",
-            product_use,
-            flags=re.IGNORECASE,
-        ).strip()
+        specification_variants = {specification.strip()}
+        if specification.upper().startswith("J"):
+            specification_variants.add(specification.strip()[1:])
+        for variant in sorted(specification_variants, key=len, reverse=True):
+            product_use = re.sub(
+                rf"[\s;；,，]*{re.escape(variant)}\s*$",
+                "",
+                product_use,
+                flags=re.IGNORECASE,
+            ).strip()
     return product_code, product_use or None
 
 
@@ -149,6 +166,7 @@ def parse_customs_declaration_workbook(
     name_column = columns["商品名称及规格型号"]
     specification_column = name_column + 1
     source_hash = hashlib.sha256(content).hexdigest()
+    document_key = source_document_key(contract_no, file_name)
     upload_batch_id = str(uuid4())
     records: list[dict[str, Any]] = []
 
@@ -180,6 +198,11 @@ def parse_customs_declaration_workbook(
             {
                 "contract_no": contract_no,
                 "invoice_no": invoice_no,
+                "source_document_key": document_key,
+                "document_total_usd": None,
+                "customs_match_status": "UNMATCHED",
+                "customs_declaration_no": None,
+                "declaration_date": None,
                 "declaration_month": None,
                 "declaration_batch": None,
                 "sequence_no": None,
@@ -210,6 +233,11 @@ def parse_customs_declaration_workbook(
     workbook.close()
     if not records:
         raise ValueError("报关单页未解析到有效商品明细")
+    document_total_usd = sum(
+        (record["total_price"] or Decimal("0")) for record in records
+    )
+    for record in records:
+        record["document_total_usd"] = document_total_usd
     return records, {
         "kind": "customs_declaration",
         "file_name": file_name,
@@ -217,5 +245,7 @@ def parse_customs_declaration_workbook(
         "upload_batch_id": upload_batch_id,
         "contract_no": contract_no,
         "invoice_no": invoice_no,
+        "source_document_key": document_key,
+        "document_total_usd": document_total_usd,
         "rows": len(records),
     }
